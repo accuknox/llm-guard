@@ -66,6 +66,22 @@ Some model providers may train their models on your requests, which can be a pri
     - `PL_PESEL`
     - `44051401458`
 
+- **Japanese identifiers**: These custom recognizers are opt-in through `entity_types`. All supported formats are
+  detected without a context keyword at a score of `0.6`; a nearby keyword raises confidence to `0.85`.
+  My Number and corporate-number candidates with invalid checksums are rejected. Driver's-license candidates are
+  never rejected by checksum: a valid checksum with context scores `0.9`, an invalid checksum with context scores
+  `0.85`, and either form without context scores `0.6`. Postal codes marked with `〒` remain at `0.6`.
+  Japanese phone numbers use the existing `PHONE_NUMBER` entity. Japanese NER for names and addresses is not
+  supported: `Anonymize` supports only English and Chinese languages.
+    - `JP_MY_NUMBER`
+    - `JP_CORPORATE_NUMBER`
+    - `JP_DRIVER_LICENSE`
+    - `JP_PASSPORT`
+    - `JP_RESIDENCE_CARD`
+    - `JP_BASIC_PENSION`
+    - `JP_BANK_ACCOUNT`
+    - `JP_POSTAL_CODE`
+
 For example:
 
 ```python
