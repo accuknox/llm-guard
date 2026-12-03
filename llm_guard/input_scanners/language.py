@@ -196,11 +196,12 @@ class Language(Scanner):
     ) -> list[dict]:
         """Return the character spans of the prompt that are in a blocked language.
 
-        Language is a property of a whole unit of text, so there is no
-        attribution step: a span is a unit that scan() flags (a sentence for
-        MatchType.SENTENCE, otherwise the prompt, or a chunk of either when it
-        is longer than the model's window). Takes the same overrides as scan(),
-        but reports every flagged unit instead of stopping at the first one.
+        Meant to be called only after scan() has flagged the prompt (e.g. to
+        explain a violation). Language is a property of a whole unit of text, so
+        there is no attribution step: a span is a sentence in a blocked language,
+        or a chunk of it when it is longer than the model's window. When no
+        single sentence is flagged, the spans are the units scan() flags. Takes
+        the same overrides as scan(); an explicit match_type is used as is.
 
         Returns a list of {"text", "score", "start", "end", "label"} dicts,
         where "label" is the blocked language with the highest score.
@@ -208,12 +209,27 @@ class Language(Scanner):
         if prompt.strip() == "":
             return []
 
+        sentences_by_default = match_type is None
         valid_languages, threshold, match_type = self._resolve_settings(
             valid_languages, threshold, match_type, allowSelectAll
         )
         if set(self._supported_languages) <= set(valid_languages):
             return []
 
+        if sentences_by_default:
+            spans = self._blocked_spans(prompt, valid_languages, threshold, MatchType.SENTENCE)
+            if spans:
+                return spans
+
+        return self._blocked_spans(prompt, valid_languages, threshold, match_type)
+
+    def _blocked_spans(
+        self,
+        prompt: str,
+        valid_languages: list[str],
+        threshold: float,
+        match_type: MatchType,
+    ) -> list[dict]:
         spans: list[dict] = []
         for unit, result_chunk in self._score_units(prompt, match_type):
             blocked = [
