@@ -525,7 +525,10 @@ class Secrets(Scanner):
         scanner's redact_mode, which still governs scan()'s sanitized output.
 
         Returns a list of {"text", "score", "start", "end", "label"} dicts,
-        where "label" is the detect-secrets type (e.g. "AWS Access Key").
+        where "label" is the detect-secrets type (e.g. "AWS Access Key"), with one
+        entry per position for every occurrence of each detected value. When
+        several detectors report the same position, a specific type wins over the
+        generic "High Entropy String" ones, then the first one alphabetically.
         """
         if prompt.strip() == "":
             return []
@@ -540,25 +543,26 @@ class Secrets(Scanner):
         finally:
             os.remove(temp_file.name)
 
-        spans: list[dict] = []
+        labels: dict[tuple[int, int], set[str]] = {}
         for file in secrets.files:
             for found_secret in secrets[file]:
-                if found_secret.secret_value is None:
+                if not found_secret.secret_value:
                     continue
 
                 secret_value = str(found_secret.secret_value)
                 start = prompt.find(secret_value)
-                if start == -1:
-                    continue
+                while start != -1:
+                    position = (start, start + len(secret_value))
+                    labels.setdefault(position, set()).add(found_secret.type)
+                    start = prompt.find(secret_value, start + 1)
 
-                spans.append(
-                    {
-                        "text": self.redact_value(secret_value, REDACT_PARTIAL),
-                        "score": 1.0,
-                        "start": start,
-                        "end": start + len(secret_value),
-                        "label": found_secret.type,
-                    }
-                )
-
-        return spans
+        return [
+            {
+                "text": self.redact_value(prompt[start:end], REDACT_PARTIAL),
+                "score": 1.0,
+                "start": start,
+                "end": end,
+                "label": min(labels[start, end], key=lambda t: ("High Entropy String" in t, t)),
+            }
+            for start, end in sorted(labels)
+        ]

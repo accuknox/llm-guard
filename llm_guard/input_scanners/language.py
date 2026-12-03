@@ -5,10 +5,11 @@ from enum import Enum
 from llm_guard.model import Model
 from llm_guard.transformers_helpers import get_tokenizer_and_model_for_classification, pipeline
 from llm_guard.util import (
+    CHUNK,
     calculate_risk_score,
     get_logger,
     split_text_by_sentences,
-    split_text_to_token_chunks,
+    split_text_to_token_chunk_offsets,
 )
 
 from .base import Scanner
@@ -102,17 +103,13 @@ class Language(Scanner):
         # allowSelectAll marks every language as valid.
         self._supported_languages = list(self._pipeline.model.config.id2label.values())
 
-    def scan(
+    def _resolve_settings(
         self,
-        prompt: str,
-        valid_languages: list[str] | None = None,
-        threshold: float | None = None,
-        match_type: MatchType | None = None,
-        allowSelectAll: bool | None = None,
-    ) -> tuple[str, bool, float]:
-        if prompt.strip() == "":
-            return prompt, True, -1.0
-
+        valid_languages: list[str] | None,
+        threshold: float | None,
+        match_type: MatchType | str | None,
+        allowSelectAll: bool | None,
+    ) -> tuple[list[str], float, MatchType]:
         if allowSelectAll is None:
             allowSelectAll = self._allow_select_all
 
@@ -128,16 +125,44 @@ class Language(Scanner):
         if isinstance(match_type, str):
             match_type = MatchType(match_type)
 
+        return valid_languages, threshold, match_type
+
+    def _score_units(self, prompt: str, match_type: MatchType) -> list[tuple[CHUNK, list[dict]]]:
+        """Score every unit of the prompt and return it with its character offsets."""
         # Chunk long inputs so nothing past the model's 512-token window is
         # silently truncated; score every chunk.
-        inputs = []
+        units = []
+        cursor = 0
         for text in match_type.get_inputs(prompt):
-            inputs.extend(split_text_to_token_chunks(self._pipeline.tokenizer, text))
-        if not inputs:
+            # Inputs are verbatim slices of the prompt, in order.
+            base = prompt.index(text, cursor)
+            cursor = base + len(text)
+            units.extend(
+                CHUNK(base + chunk.start, base + chunk.end)
+                for chunk in split_text_to_token_chunk_offsets(self._pipeline.tokenizer, text)
+            )
+        if not units:
+            return []
+
+        results_all = self._pipeline([prompt[unit.start : unit.end] for unit in units])
+        return list(zip(units, results_all))
+
+    def scan(
+        self,
+        prompt: str,
+        valid_languages: list[str] | None = None,
+        threshold: float | None = None,
+        match_type: MatchType | None = None,
+        allowSelectAll: bool | None = None,
+    ) -> tuple[str, bool, float]:
+        if prompt.strip() == "":
             return prompt, True, -1.0
 
-        results_all = self._pipeline(inputs)
-        for result_chunk in results_all:
+        valid_languages, threshold, match_type = self._resolve_settings(
+            valid_languages, threshold, match_type, allowSelectAll
+        )
+
+        for _, result_chunk in self._score_units(prompt, match_type):
             languages_above_threshold = [
                 result["label"] for result in result_chunk if result["score"] > threshold
             ]
@@ -160,3 +185,64 @@ class Language(Scanner):
         LOGGER.debug("Only valid languages are found in the text.")
 
         return prompt, True, -1.0
+
+    def analyze_spans(
+        self,
+        prompt: str,
+        valid_languages: list[str] | None = None,
+        threshold: float | None = None,
+        match_type: MatchType | None = None,
+        allowSelectAll: bool | None = None,
+    ) -> list[dict]:
+        """Return the character spans of the prompt that are in a blocked language.
+
+        Language is a property of a whole unit of text, so there is no
+        attribution step: a span is a unit that scan() flags (a sentence for
+        MatchType.SENTENCE, otherwise the prompt, or a chunk of either when it
+        is longer than the model's window). Takes the same overrides as scan(),
+        but reports every flagged unit instead of stopping at the first one.
+
+        Returns a list of {"text", "score", "start", "end", "label"} dicts,
+        where "label" is the blocked language with the highest score.
+        """
+        if prompt.strip() == "":
+            return []
+
+        valid_languages, threshold, match_type = self._resolve_settings(
+            valid_languages, threshold, match_type, allowSelectAll
+        )
+        if set(self._supported_languages) <= set(valid_languages):
+            return []
+
+        spans: list[dict] = []
+        for unit, result_chunk in self._score_units(prompt, match_type):
+            blocked = [
+                result
+                for result in result_chunk
+                if result["score"] > threshold and result["label"] not in valid_languages
+            ]
+            if not blocked:
+                continue
+
+            top = max(blocked, key=lambda result: result["score"])
+            score = round(top["score"], 4)
+
+            # Consecutive chunks of a long text overlap.
+            if spans and spans[-1]["label"] == top["label"] and unit.start < spans[-1]["end"]:
+                last = spans[-1]
+                last["end"] = unit.end
+                last["text"] = prompt[last["start"] : last["end"]]
+                last["score"] = max(last["score"], score)
+                continue
+
+            spans.append(
+                {
+                    "text": prompt[unit.start : unit.end],
+                    "score": score,
+                    "start": unit.start,
+                    "end": unit.end,
+                    "label": top["label"],
+                }
+            )
+
+        return spans

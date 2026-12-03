@@ -189,10 +189,10 @@ def split_text_to_word_chunks(
     ]
 
 
-def split_text_to_token_chunks(
+def split_text_to_token_chunk_offsets(
     tokenizer, text: str, max_tokens: int = 512, overlap: int = 32
-) -> list[str]:
-    """Split text into substrings that each stay within the model's token limit.
+) -> list[CHUNK]:
+    """Split text into character ranges that each stay within the model's token limit.
 
     Uses the model's own (fast) tokenizer so every chunk is guaranteed to fit in
     ``max_tokens`` after the [CLS]/[SEP] special tokens are added, avoiding the
@@ -203,7 +203,7 @@ def split_text_to_token_chunks(
     :param text: The text to split.
     :param max_tokens: The model's max sequence length (special tokens included).
     :param overlap: Number of overlapping tokens between consecutive chunks.
-    :return: List of text substrings, each within the token limit.
+    :return: List of start and end character positions, each within the token limit.
     """
     if not text:
         return []
@@ -215,18 +215,26 @@ def split_text_to_token_chunks(
     # Reserve room for the [CLS]/[SEP] (or <s>/</s>) special tokens.
     window = max_tokens - 2
     if n <= window:
-        return [text]
+        return [CHUNK(0, len(text))]
 
     stride = max(window - overlap, 1)
     chunks = []
     for start in range(0, n, stride):
         end = min(start + window, n)
-        start_char = offsets[start][0]
-        end_char = offsets[end - 1][1]
-        chunks.append(text[start_char:end_char])
+        chunks.append(CHUNK(offsets[start][0], offsets[end - 1][1]))
         if end >= n:
             break
     return chunks
+
+
+def split_text_to_token_chunks(
+    tokenizer, text: str, max_tokens: int = 512, overlap: int = 32
+) -> list[str]:
+    """Same as split_text_to_token_chunk_offsets, but returns the text of each chunk."""
+    return [
+        text[chunk.start : chunk.end]
+        for chunk in split_text_to_token_chunk_offsets(tokenizer, text, max_tokens, overlap)
+    ]
 
 
 def truncate_tokens_head_tail(tokens, max_length=512, head_length=128, tail_length=382):
