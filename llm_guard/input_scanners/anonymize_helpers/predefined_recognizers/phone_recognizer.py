@@ -11,6 +11,7 @@ class PhoneRecognizer(PresidioPhoneRecognizer):
         *PresidioPhoneRecognizer.DEFAULT_SUPPORTED_REGIONS,
         "IN",
         "CN",
+        "JP",
     )
     SCORE = 0.75
 

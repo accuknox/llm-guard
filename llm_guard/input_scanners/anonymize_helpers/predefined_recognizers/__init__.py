@@ -4,6 +4,26 @@ from presidio_analyzer import EntityRecognizer
 
 
 def _get_predefined_recognizers(language: str) -> list[Callable[..., EntityRecognizer]]:
+    from .jp_bank_account_recognizer import JpBankAccountRecognizer
+    from .jp_basic_pension_recognizer import JpBasicPensionRecognizer
+    from .jp_corporate_number_recognizer import JpCorporateNumberRecognizer
+    from .jp_driver_license_recognizer import JpDriverLicenseRecognizer
+    from .jp_my_number_recognizer import JpMyNumberRecognizer
+    from .jp_passport_recognizer import JpPassportRecognizer
+    from .jp_postal_code_recognizer import JpPostalCodeRecognizer
+    from .jp_residence_card_recognizer import JpResidenceCardRecognizer
+
+    jp_recognizers = [
+        JpMyNumberRecognizer,
+        JpCorporateNumberRecognizer,
+        JpDriverLicenseRecognizer,
+        JpPassportRecognizer,
+        JpResidenceCardRecognizer,
+        JpBasicPensionRecognizer,
+        JpBankAccountRecognizer,
+        JpPostalCodeRecognizer,
+    ]
+
     if language == "zh":
         from .zh import CryptoRecognizer, EmailRecognizer, IpRecognizer, PhoneRecognizer
 
@@ -12,6 +32,7 @@ def _get_predefined_recognizers(language: str) -> list[Callable[..., EntityRecog
             PhoneRecognizer,
             EmailRecognizer,
             IpRecognizer,
+            *jp_recognizers,
         ]
     from .ae_emirates_id_recognizer import AeEmiratesIdRecognizer
     from .credit_card_recognizer import CreditCardRecognizer
@@ -39,6 +60,7 @@ def _get_predefined_recognizers(language: str) -> list[Callable[..., EntityRecog
         PeselNumberRecognizer,
         InUpiRecognizer,
         InTanRecognizer,
+        *jp_recognizers,
         AeEmiratesIdRecognizer,
         NrpRecognizer,
     ]

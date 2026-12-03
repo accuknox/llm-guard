@@ -31,6 +31,33 @@ def _fake_indian_tan() -> str:
     return fake.bothify(text="????#####?").upper()
 
 
+def _fake_jp_my_number() -> str:
+    from .predefined_recognizers.jp_my_number_recognizer import JpMyNumberRecognizer
+
+    first_eleven = str(fake.random_number(digits=11, fix_len=True))
+    return first_eleven + JpMyNumberRecognizer.calculate_check_digit(first_eleven)
+
+
+def _fake_jp_corporate_number() -> str:
+    from .predefined_recognizers.jp_corporate_number_recognizer import (
+        JpCorporateNumberRecognizer,
+    )
+
+    base_number = str(fake.random_number(digits=12, fix_len=True))
+    return JpCorporateNumberRecognizer.calculate_check_digit(base_number) + base_number
+
+
+def _fake_jp_driver_license() -> str:
+    from .predefined_recognizers.jp_driver_license_recognizer import (
+        JpDriverLicenseRecognizer,
+    )
+
+    first_ten = str(fake.random_number(digits=10, fix_len=True))
+    check_digit = JpDriverLicenseRecognizer.calculate_check_digit(first_ten)
+    reissue_digit = str(fake.random_int(min=0, max=9))
+    return first_ten + check_digit + reissue_digit
+
+
 _entity_faker_map: dict[str, Callable[[], Any]] = {
     # Global entities
     "CREDIT_CARD": fake.credit_card_number,
@@ -95,6 +122,24 @@ _entity_faker_map: dict[str, Callable[[], Any]] = {
     "IN_IFSC": _fake_indian_ifsc,
     "IN_UPI": cast(Callable[[], str], lambda: fake.bothify(text="user####@okaxis")),
     "IN_TAN": _fake_indian_tan,
+    # Japan-specific entities
+    "JP_MY_NUMBER": _fake_jp_my_number,
+    "JP_CORPORATE_NUMBER": _fake_jp_corporate_number,
+    "JP_DRIVER_LICENSE": _fake_jp_driver_license,
+    "JP_PASSPORT": cast(Callable[[], str], lambda: fake.bothify(text="??#######").upper()),
+    "JP_RESIDENCE_CARD": cast(
+        Callable[[], str], lambda: fake.bothify(text="??########??").upper()
+    ),
+    "JP_BASIC_PENSION": cast(
+        Callable[[], str], lambda: fake.bothify(text="####-######")
+    ),
+    "JP_BANK_ACCOUNT": cast(
+        Callable[[], str], lambda: str(fake.random_number(digits=7, fix_len=True))
+    ),
+    "JP_POSTAL_CODE": cast(
+        Callable[[], str],
+        lambda: fake.bothify(text="###-####"),
+    ),
 }
 
 
