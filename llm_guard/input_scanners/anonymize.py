@@ -413,6 +413,20 @@ class Anonymize(Scanner):
             allow_list=allowed_names,
             score_threshold=threshold,
         )
+        # Leave alone the replacements this vault already holds: a use_faker value looks
+        # like PII, and replacing it again would hide it from a later Deanonymize. Match
+        # by span, because the model can tag a fake name's first and last name apart.
+        held_spans = [
+            match.span()
+            for placeholder, _ in vault.get()
+            if placeholder
+            for match in re.finditer(re.escape(placeholder), prompt)
+        ]
+        analyzer_results = [
+            result
+            for result in analyzer_results
+            if not any(start <= result.start and result.end <= end for start, end in held_spans)
+        ]
 
         risk_score = round(
             (
