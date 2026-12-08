@@ -751,3 +751,27 @@ def test_scan_allow_select_all_per_call_override():
     scanner = Anonymize(Vault(), entity_types=["EMAIL_ADDRESS"], allowSelectAll=True)
     assert scanner.scan(prompt)[1] is False
     assert scanner.scan(prompt, allowSelectAll=False)[1] is True
+
+
+def test_scan_leaves_the_vaults_own_fake_values_alone():
+    """Text already anonymized with use_faker keeps its fake values on a second scan,
+    so a later Deanonymize still finds them. The model tags a fake name's first and
+    last name separately, so neither half may be replaced either."""
+    entries = [
+        ("Laura Bennett", "John Smith"),
+        ("lbennett@example.org", "john.smith@example.com"),
+    ]
+    vault = Vault(list(entries))
+    scanner = Anonymize(vault, use_faker=True)
+    anonymized = "Laura Bennett wrote from lbennett@example.org."
+
+    assert scanner.scan(anonymized) == (anonymized, True, -1.0)
+    assert vault.get() == entries
+
+    sanitized, valid, _ = scanner.scan(f"{anonymized} Also cc Maria Garcia.")
+
+    assert sanitized.startswith(anonymized)
+    assert "Maria Garcia" not in sanitized
+    assert valid is False
+    assert vault.get()[: len(entries)] == entries
+    assert [value for _, value in vault.get()[len(entries) :]] == ["Maria Garcia"]
