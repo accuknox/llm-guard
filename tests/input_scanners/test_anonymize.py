@@ -775,3 +775,26 @@ def test_scan_leaves_the_vaults_own_fake_values_alone():
     assert valid is False
     assert vault.get()[: len(entries)] == entries
     assert [value for _, value in vault.get()[len(entries) :]] == ["Maria Garcia"]
+
+
+@pytest.mark.parametrize(
+    "prompt,expected_prompt",
+    [
+        (
+            "Here are 3 sample email addresses:\n\n"
+            "1. alex.morgan@example.com\n2. priya.sharma@example.com\n3. jordan.lee@example.com",
+            "Here are 3 sample email addresses:\n\n"
+            "1. [REDACTED_EMAIL_ADDRESS_1]\n2. [REDACTED_EMAIL_ADDRESS_2]\n3. [REDACTED_EMAIL_ADDRESS_3]",
+        ),
+        (
+            "Call:\n1. +1 415-555-0134\n2. +1 212-555-0187\n3. +1 646-555-0199",
+            "Call:\n1. [REDACTED_PHONE_NUMBER_1]\n2. [REDACTED_PHONE_NUMBER_2]\n3. [REDACTED_PHONE_NUMBER_3]",
+        ),
+    ],
+)
+def test_scan_keeps_each_list_item_apart(prompt, expected_prompt):
+    """The model's span can run into the next line; each item still gets its own placeholder."""
+    sanitized, valid, _ = Anonymize(Vault()).scan(prompt)
+
+    assert sanitized == expected_prompt
+    assert valid is False

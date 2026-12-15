@@ -189,9 +189,15 @@ class TransformersRecognizer(EntityRecognizer):
                 float(round(res["score"], 2)), textual_explanation, res["word"]
             )
 
+            # The model's span can run past its entity into the next line of a list
+            # ("a@x.com\n2. b"), and merged with its neighbours that hides the whole list
+            # behind one placeholder. An entity ends at a line break.
             word = text[res["start"] : res["end"]]
-            if word[0] == " ":
-                res["start"] += 1
+            res["start"] += len(word) - len(word.lstrip())
+            line = text[res["start"] : res["end"]].split("\n", 1)[0].rstrip()
+            if not line:
+                continue
+            res["end"] = res["start"] + len(line)
             transformers_result = self._convert_to_recognizer_result(res, explanation)
 
             results.append(transformers_result)
