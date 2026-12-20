@@ -36,8 +36,8 @@ PHILOMATH_MODEL = Model(
 # thresholds.json). An int8 ONNX export lives under onnx-int8/, but no plain ONNX
 # export is published, so use_onnx would fall back to an on-the-fly export.
 CODE_IDENTIFICATION_ENCODER_V1 = Model(
-    path="Accuknoxtechnologies/Code-Identification-Encoder-v1",
-    revision="90cfc37b065ad20f84ad18772c6b15a8fe1f0ee7",
+    path="Accuknoxtechnologies/Code-Identification-Encoder-v2",
+    revision="cfd9f489b057d015216682a90d881e08c00a5130",
     pipeline_kwargs={
         "top_k": None,
         "function_to_apply": "sigmoid",
