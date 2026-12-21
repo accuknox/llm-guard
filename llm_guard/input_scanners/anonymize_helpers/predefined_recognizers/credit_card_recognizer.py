@@ -1,6 +1,7 @@
 from typing import List, Optional, Tuple
 
-from presidio_analyzer import Pattern
+from presidio_analyzer import Pattern, RecognizerResult
+from presidio_analyzer.nlp_engine import NlpArtifacts
 from presidio_analyzer.predefined_recognizers import (
     CreditCardRecognizer as PresidioCreditCardRecognizer,
 )
@@ -33,3 +34,26 @@ class CreditCardRecognizer(PresidioCreditCardRecognizer):
             replacement_pairs=replacement_pairs or [("-", ""), (" ", ""), (".", "")],
             **kwargs,
         )
+
+    def analyze(
+        self,
+        text: str,
+        entities: List[str],
+        nlp_artifacts: Optional[NlpArtifacts] = None,
+        regex_flags: Optional[int] = None,
+    ) -> List[RecognizerResult]:
+        results = super().analyze(text, entities, nlp_artifacts, regex_flags)
+        if self.supported_entities != ["CREDIT_CARD"] or "JP_CREDIT_CARD_JCB" not in entities:
+            return results
+
+        from .jp_additional_recognizers import JpCreditCardJcbRecognizer
+
+        # JpCreditCardJcbRecognizer owns every JCB-range number (scoring or rejecting it by
+        # context), so the generic 1.0 card score must not apply to those spans.
+        jcb_recognizer = JpCreditCardJcbRecognizer(supported_language=self.supported_language)
+        jcb_spans = jcb_recognizer.jcb_range_spans(text)
+        return [
+            result
+            for result in results
+            if not any(result.start < end and start < result.end for start, end in jcb_spans)
+        ]
