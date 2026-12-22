@@ -78,6 +78,10 @@ def test_health_insurance_insured_symbol_number_and_branch() -> None:
             "記号：東京１２ 番号：３４５ （枝番）００",
         ),
         ("被保険者 記号 12345678・番号 9", "記号 12345678・番号 9"),
+        (
+            "健康保険証の記号は1234、番号は567890、枝番は01です。",
+            "記号は1234、番号は567890、枝番は01",
+        ),
     ):
         results = _results(recognizer, text, "JP_HEALTH_INSURANCE_NUMBER")
         assert [text[r.start : r.end] for r in results] == [expected], text
@@ -90,7 +94,7 @@ def test_health_insurance_insured_symbol_number_and_branch() -> None:
         assert _spans(recognizer, text) == [], text
 
 
-def test_health_insurer_number_needs_checksum_and_insured_identifier() -> None:
+def test_health_insurer_number_needs_checksum_and_label_or_insured_identifier() -> None:
     recognizer = JpHealthInsuranceNumberRecognizer()
     eight_digit = "38076014"  # MHLW's published checksum example.
     six_digit = "061234"
@@ -98,13 +102,23 @@ def test_health_insurer_number_needs_checksum_and_insured_identifier() -> None:
 
     for candidate in (eight_digit, six_digit):
         assert not recognizer.invalidate_result(candidate)
-        assert _spans(recognizer, f"保険者番号 {candidate}") == []
+        assert _spans(recognizer, f"保険者番号 {candidate}") == [candidate]
+        assert _spans(recognizer, f"健康保険 {candidate}") == []
+        assert _spans(recognizer, f"雇用保険被保険者番号 {candidate}") == []
         results = _results(
             recognizer, f"保険者番号 {candidate} {insured}", "JP_HEALTH_INSURANCE_NUMBER"
         )
         assert sorted(r.score for r in results) == [0.85, 0.85]
         assert candidate in [f"保険者番号 {candidate} {insured}"[r.start : r.end] for r in results]
 
+    for text, expected in (
+        ("健康保険証の保険者番号：06131239 を入力してください。", "06131239"),
+        ("被保険者証 保険者番号 131011 の国民健康保険です。", "131011"),
+        ("insurer number 34270454 for my health insurance card.", "34270454"),
+    ):
+        assert _spans(recognizer, text) == [expected], text
+
+    assert _spans(recognizer, "保険者番号 38076015") == []
     assert _spans(recognizer, f"保険者番号38076015です {insured}") == [insured]
     assert _spans(recognizer, f"保険者番号Ａ38076014です {insured}") == [insured]
     assert "３８０７６０１４" in _spans(recognizer, f"保険者番号３８０７６０１４ {insured}")
@@ -896,7 +910,7 @@ def test_japanese_detectors_ignore_random_digits_and_unrelated_prose() -> None:
             "株式会社ABCの方針です。営業部の判断です。",
             "三菱UFJ銀行の新宿支店に行きました。",
             "競合の資料は社外秘です。",
-            "保険者番号 38076014 を確認してください。",
+            "雇用保険被保険者番号 38076014 を確認してください。",
             "渋谷区の天気は晴れです。",
         ]
     )
@@ -988,3 +1002,68 @@ def test_final_hardening_false_positive_regressions() -> None:
         "渋谷区道玄坂1-2-3 渋谷ビル5階",
     ):
         assert _spans(address, text) == [text.removeprefix("送付先：")], text
+
+
+def test_long_english_context_phrase_only_needs_to_end_near_the_match() -> None:
+    for recognizer, text, expected in (
+        (
+            JpSpecifiedResidenceCardRecognizer(),
+            "specified residence card number: JK55555555LM",
+            "JK55555555LM",
+        ),
+        (
+            JpEmploymentInsuranceNumberRecognizer(),
+            "employment insurance insured number 3456-789012-3",
+            "3456-789012-3",
+        ),
+        (
+            JpSocialInsuranceOfficeIdRecognizer(),
+            "labour insurance number 27-3-01-654321-000",
+            "27-3-01-654321-000",
+        ),
+        (
+            JpVehicleVinPlateRecognizer(),
+            "vehicle identification number JHMGE8H303AC12345",
+            "JHMGE8H303AC12345",
+        ),
+    ):
+        assert _spans(recognizer, text) == [expected], text
+    # The phrase must still end within the 20-character window before the match.
+    assert (
+        _spans(
+            JpEmploymentInsuranceNumberRecognizer(),
+            "employment insurance insured number was printed on the card 3456-789012-3",
+        )
+        == []
+    )
+
+
+def test_vehicle_plate_may_follow_a_hiragana_particle() -> None:
+    plate = JpVehicleVinPlateRecognizer()
+    assert _spans(plate, "ナンバープレート番号は品川300さ12-34です。") == ["品川300さ12-34"]
+    assert _spans(plate, "ナンバープレートを品川300さ12-34に変更") == ["品川300さ12-34"]
+    # A region name inside a longer word is still not a plate.
+    assert _spans(plate, "ナンバープレートは東品川300さ12-34です。") == []
+    assert _spans(plate, "ナンバープレートはおか品川300さ12-34です。") == []
+
+
+def test_invoice_registration_number_english_label() -> None:
+    invoice = JpInvoiceRegNumberRecognizer()
+    assert _spans(invoice, "invoice registration number T7123456789012") == ["T7123456789012"]
+    assert _spans(invoice, "registration number T7123456789012") == []
+
+
+def test_meishi_fields_on_one_line_separated_by_commas_or_wide_spaces() -> None:
+    meishi = JpMeishiBlockRecognizer()
+    for text in (
+        "山田太郎、株式会社サンプル、営業部 部長、TEL 03-1234-5678、Email yamada@example.co.jp",
+        "鈴木一郎、有限会社ABC、代表取締役、FAX 03-5678-1234、Email suzuki@abc.co.jp",
+        "山田太郎  株式会社サンプル  yamada@example.co.jp",
+    ):
+        assert _spans(meishi, text) == [text], text
+    # Person, organization and contact are still all required.
+    for text in (
+        "株式会社サンプル、営業部 部長、TEL 03-1234-5678",
+        "山田太郎、株式会社サンプルに入社しました。",
+    ):
+        assert _spans(meishi, text) == [], text

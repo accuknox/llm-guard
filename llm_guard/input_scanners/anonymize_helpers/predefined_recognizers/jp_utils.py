@@ -20,16 +20,20 @@ def normalize_jp_numeric_candidate(
 
 
 def has_jp_context_keyword(text: str, start: int, end: int, keywords: list[str]) -> bool:
-    prefix = unicodedata.normalize(
-        "NFKC", text[max(0, start - JP_CONTEXT_PREFIX_CHARS) : start]
-    ).casefold()
-    suffix = unicodedata.normalize(
-        "NFKC", text[end : min(len(text), end + JP_CONTEXT_SUFFIX_CHARS)]
-    ).casefold()
-    normalized_keywords = [
-        unicodedata.normalize("NFKC", keyword).casefold() for keyword in keywords
-    ]
-    return any(keyword in prefix or keyword in suffix for keyword in normalized_keywords)
+    for keyword in keywords:
+        normalized = unicodedata.normalize("NFKC", keyword).casefold()
+        # Multi-word English phrases are longer than the window, so they only need to end
+        # within it (before the match) or start within it (after). Japanese keywords must
+        # still fit entirely inside the window.
+        extra = len(normalized) if normalized.isascii() else 0
+        prefix = text[max(0, start - JP_CONTEXT_PREFIX_CHARS - extra) : start]
+        suffix = text[end : end + JP_CONTEXT_SUFFIX_CHARS + extra]
+        if (
+            normalized in unicodedata.normalize("NFKC", prefix).casefold()
+            or normalized in unicodedata.normalize("NFKC", suffix).casefold()
+        ):
+            return True
+    return False
 
 
 def score_jp_contextual_results(

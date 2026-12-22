@@ -15,6 +15,7 @@ from presidio_analyzer.nlp_engine import NlpArtifacts
 from .credit_card_recognizer import CreditCardRecognizer
 from .jp_corporate_number_recognizer import JpCorporateNumberRecognizer
 from .jp_utils import (
+    JP_CONTEXT_PREFIX_CHARS,
     JP_DASH_CHARACTERS,
     find_jp_phone_spans,
     has_jp_context_keyword,
@@ -70,12 +71,16 @@ class _JpContextualRecognizer(_JpPatternRecognizer):
 
 
 _INSURED_SEP = rf"(?:{_SPACE}|[\r\n・,、，/／])*"
+# Labels may be followed by a colon or a topic/subject particle ("記号は1234").
+_INSURED_LABEL_GAP = rf"{_SPACE}*(?:[:：]|は|が)?{_SPACE}*"
 _INSURED_SYMBOL_PATTERN = (
-    rf"記号{_SPACE}*[:：]?{_SPACE}*[0-9０-９A-Za-zＡ-Ｚａ-ｚ一-龯々ぁ-んァ-ヺ]{{1,8}}?"
-    rf"{_INSURED_SEP}番号{_SPACE}*[:：]?{_SPACE}*{_DIGIT}{{1,10}}(?!{_DIGIT})"
-    rf"(?:{_INSURED_SEP}[(（]?枝番[)）]?{_SPACE}*[:：]?{_SPACE}*{_DIGIT}{{2}}(?!{_DIGIT}))?"
+    rf"記号{_INSURED_LABEL_GAP}[0-9０-９A-Za-zＡ-Ｚａ-ｚ一-龯々ぁ-んァ-ヺ]{{1,8}}?"
+    rf"{_INSURED_SEP}番号{_INSURED_LABEL_GAP}{_DIGIT}{{1,10}}(?!{_DIGIT})"
+    rf"(?:{_INSURED_SEP}[(（]?枝番[)）]?{_INSURED_LABEL_GAP}{_DIGIT}{{2}}(?!{_DIGIT}))?"
 )
 _INSURER_PAIR_WINDOW = 80
+# 被保険者番号 is the insured person's number (e.g. employment insurance), not the insurer's.
+_INSURER_LABEL = re.compile(r"(?<!被)保険者番号|insurer\s*number", re.IGNORECASE)
 
 
 class JpHealthInsuranceNumberRecognizer(_JpContextualRecognizer):
@@ -83,8 +88,9 @@ class JpHealthInsuranceNumberRecognizer(_JpContextualRecognizer):
 
     記号 and 番号 are assigned per insurer with no national length, so they are taken only
     from labeled fields in health-insurance context (枝番 is two digits). The 保険者番号
-    identifies the insurer rather than a person; it is reported only when its MHLW check
-    digit is valid and a labeled insured symbol/number appears on the same card text.
+    is reported only when its MHLW check digit is valid and it is either explicitly
+    labeled (保険者番号 / insurer number) or a labeled insured symbol/number appears on
+    the same card text.
     """
 
     ENTITY = "JP_HEALTH_INSURANCE_NUMBER"
@@ -122,9 +128,19 @@ class JpHealthInsuranceNumberRecognizer(_JpContextualRecognizer):
             for result in results
             if text[result.start] != "記"
             and not any(result.start < other.end and other.start < result.end for other in insured)
-            and any(abs(result.start - other.start) <= _INSURER_PAIR_WINDOW for other in insured)
+            and (
+                any(abs(result.start - other.start) <= _INSURER_PAIR_WINDOW for other in insured)
+                or self._has_insurer_label(text, result.start)
+            )
         ]
         return insured + insurers
+
+    @staticmethod
+    def _has_insurer_label(text: str, start: int) -> bool:
+        prefix = unicodedata.normalize(
+            "NFKC", text[max(0, start - JP_CONTEXT_PREFIX_CHARS) : start]
+        )
+        return _INSURER_LABEL.search(prefix) is not None
 
     def invalidate_result(self, pattern_text: str) -> bool:
         if pattern_text.startswith("記号"):
@@ -964,7 +980,8 @@ class JpMeishiBlockRecognizer(LocalRecognizer):
 
     A block must name a person and an organization and carry contact details (phone,
     e-mail, postal code, or a prefecture-led address). A department, job title, or postal
-    code raises confidence. There is no official business-card layout, so this is a
+    code raises confidence. Fields may be on separate lines or on one line separated by 、
+    or runs of two or more spaces. There is no official business-card layout, so this is a
     co-occurrence heuristic.
     """
 
@@ -998,6 +1015,7 @@ class JpMeishiBlockRecognizer(LocalRecognizer):
     _POSTAL = re.compile(rf"〒[ \t]*[0-9]{{3}}{_DASH}?[0-9]{{4}}(?![0-9])")
     _PHONE_LABEL = re.compile(r"(?:TEL|FAX|電話|携帯|Mobile|Phone)[ \t:]*([^\r\n]+)", re.IGNORECASE)
     _DELIMITER = re.compile(r"^[ \t　]*(?:[-‐―ー=_*━─~〜]{2,}[ \t　]*)?$")
+    _SEGMENT_SEPARATOR = re.compile(r"(、|[ \t　]{2,})")
 
     def __init__(self, supported_language: str = "en") -> None:
         super().__init__(supported_entities=[self.ENTITY], supported_language=supported_language)
@@ -1023,7 +1041,12 @@ class JpMeishiBlockRecognizer(LocalRecognizer):
                 self._append_block_result(text, block, results)
                 block = []
             else:
-                block.append((offset, offset + len(content)))
+                # One-line cards list their fields with 、 or wide spaces instead of newlines.
+                position = offset
+                for index, part in enumerate(self._SEGMENT_SEPARATOR.split(content)):
+                    if index % 2 == 0 and part.strip(" \t　"):
+                        block.append((position, position + len(part)))
+                    position += len(part)
             offset += len(line)
         self._append_block_result(text, block, results)
         return results
@@ -1081,10 +1104,9 @@ class JpMeishiBlockRecognizer(LocalRecognizer):
         if not lines or len(lines) > 8:
             return
         start, end = lines[0][0], lines[-1][1]
-        block = text[start:end]
-        if len(block) > 400:
+        if end - start > 400:
             return
-        normalized = unicodedata.normalize("NFKC", block).replace("\r\n", "\n")
+        normalized = "\n".join(unicodedata.normalize("NFKC", text[s:e]) for s, e in lines)
         if not (
             self._ORGANIZATION.search(normalized)
             and self._has_person(normalized)
@@ -1121,7 +1143,7 @@ class JpInvoiceRegNumberRecognizer(_JpContextualRecognizer):
             0.35,
         )
     ]
-    CONTEXT = ["登録番号", "適格請求書", "invoice", "インボイス"]
+    CONTEXT = ["登録番号", "適格請求書", "invoice", "インボイス", "invoice registration number"]
     CONTEXT_SCORE = 0.65
 
     def analyze(
@@ -1334,7 +1356,7 @@ class JpVehicleVinPlateRecognizer(_JpContextualRecognizer):
         Pattern("Japanese Domestic Chassis Number", _bounded(_DOMESTIC_CHASSIS), 0.3),
         Pattern(
             "Japanese Vehicle Plate",
-            rf"(?<![一-龯ぁ-ん])(?:{'|'.join(_REGIONS.split())}){_SPACE}*"
+            rf"(?:(?<![一-龯ぁ-ん])|(?<=[はがをのでに]))(?:{'|'.join(_REGIONS.split())}){_SPACE}*"
             rf"{_DIGIT}[0-9０-９{_CLASS_LETTERS}]{{2}}{_SPACE}*[{_KANA}]{_SPACE}*"
             rf"(?:{_DIGIT}{{2}}{_DASH}{_DIGIT}{{2}}|[・･]{{1,3}}{_DIGIT}{{1,3}}|{_DIGIT}{{1,4}})"
             rf"(?!{_ALNUM}|{_DASH}{_DIGIT})",
