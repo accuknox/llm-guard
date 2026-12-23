@@ -48,10 +48,15 @@ class CreditCardRecognizer(PresidioCreditCardRecognizer):
 
         from .jp_additional_recognizers import JpCreditCardJcbRecognizer
 
-        # JpCreditCardJcbRecognizer owns every JCB-range number (scoring or rejecting it by
-        # context), so the generic 1.0 card score must not apply to those spans.
+        # The generic result yields only where JpCreditCardJcbRecognizer reports the same
+        # number at a maskable score; a low-scored or rejected JCB-range number keeps the
+        # generic card result so it is still masked.
         jcb_recognizer = JpCreditCardJcbRecognizer(supported_language=self.supported_language)
-        jcb_spans = jcb_recognizer.jcb_range_spans(text)
+        jcb_spans = [
+            (result.start, result.end)
+            for result in jcb_recognizer.analyze(text, ["JP_CREDIT_CARD_JCB"])
+            if result.score >= JpCreditCardJcbRecognizer.CONTEXT_SCORE
+        ]
         return [
             result
             for result in results

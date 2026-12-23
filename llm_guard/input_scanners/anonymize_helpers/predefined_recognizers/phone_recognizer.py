@@ -5,8 +5,6 @@ from presidio_analyzer import EntityRecognizer, RecognizerResult
 from presidio_analyzer.nlp_engine import NlpArtifacts
 from presidio_analyzer.predefined_recognizers import PhoneRecognizer as PresidioPhoneRecognizer
 
-from .jp_utils import find_jp_phone_spans
-
 
 class PhoneRecognizer(PresidioPhoneRecognizer):
     DEFAULT_SUPPORTED_REGIONS = (
@@ -93,8 +91,16 @@ class PhoneRecognizer(PresidioPhoneRecognizer):
             )
 
         if "JP_PHONE_NUMBER" in entities:
-            # JpPhoneNumberRecognizer reports these spans under the Japan-specific entity.
-            jp_spans = set(find_jp_phone_spans(text))
+            from .jp_additional_recognizers import JpPhoneNumberRecognizer
+
+            # Yield only the spans JpPhoneNumberRecognizer actually reports; numbers it
+            # rejects (amounts, other-ID labels) keep their generic PHONE_NUMBER result.
+            jp_spans = {
+                (result.start, result.end)
+                for result in JpPhoneNumberRecognizer(
+                    supported_language=self.supported_language
+                ).analyze(text, ["JP_PHONE_NUMBER"])
+            }
             results = [result for result in results if (result.start, result.end) not in jp_spans]
 
         return EntityRecognizer.remove_duplicates(results)

@@ -1,4 +1,5 @@
 import random
+import time
 from importlib import import_module
 
 import pytest
@@ -355,7 +356,7 @@ def test_meishi_block_requires_person_organization_and_contact() -> None:
         "株式会社青空\nTEL 03-1234-5678",
         "宇宙 太郎\nTEL 03-1234-5678",
         "株式会社青空では部長が各部と会議をした。",
-        block + "\n" + "あ\n" * 7,
+        block + "\n" + "あ\n" * 14,
     ):
         assert _spans(meishi, text) == [], text
 
@@ -522,19 +523,31 @@ def test_jcb_entity_requires_card_context_and_rejects_other_number_labels() -> N
 
 @pytest.mark.parametrize(
     "text",
-    ["3528-0000-0000-0007 shipped", "order no 3528 0000 0000 0007", "注文番号 3528000000000007"],
+    [
+        "3528-0000-0000-0007 shipped",
+        "order no 3528 0000 0000 0007",
+        "注文番号 3528000000000007",
+        "please charge 3530 1113 3330 0000 today",
+        "Member ID 3530111333300000",
+    ],
 )
-def test_generic_credit_card_steps_aside_for_every_jcb_range_number(text: str) -> None:
+def test_generic_credit_card_kept_when_jcb_scores_low_or_rejects(text: str) -> None:
     entities = ["CREDIT_CARD", "JP_CREDIT_CARD_JCB"]
     generic = CreditCardRecognizer()
-    assert [r.entity_type for r in generic.analyze(text, ["CREDIT_CARD"])] == ["CREDIT_CARD"]
-    assert generic.analyze(text, entities) == []
     jcb_scores = [r.score for r in JpCreditCardJcbRecognizer().analyze(text, entities)]
     assert all(score < 0.5 for score in jcb_scores)
-    visa = "Visa 4111 1111 1111 1111"
-    assert [visa[r.start : r.end] for r in generic.analyze(visa, entities)] == [
+    assert [(r.entity_type, r.score) for r in generic.analyze(text, entities)] == [
+        ("CREDIT_CARD", 1.0)
+    ]
+
+
+def test_generic_credit_card_steps_aside_when_jcb_reports_with_context() -> None:
+    entities = ["CREDIT_CARD", "JP_CREDIT_CARD_JCB"]
+    text = "JCBカード番号 3528-0000-0000-0007, Visa 4111 1111 1111 1111"
+    assert [text[r.start : r.end] for r in CreditCardRecognizer().analyze(text, entities)] == [
         "4111 1111 1111 1111"
     ]
+    assert _spans(JpCreditCardJcbRecognizer(), text) == ["3528-0000-0000-0007"]
 
 
 def test_chinese_credit_card_reuse_keeps_generic_and_japanese_patterns(
@@ -1067,3 +1080,128 @@ def test_meishi_fields_on_one_line_separated_by_commas_or_wide_spaces() -> None:
         "山田太郎、株式会社サンプルに入社しました。",
     ):
         assert _spans(meishi, text) == [], text
+
+
+def test_self_introduction_does_not_backtrack_on_long_whitespace() -> None:
+    honorific = JpHonorificFullNameRecognizer()
+    started = time.perf_counter()
+    assert _results(honorific, " " * 5000 + "foo", "JP_HONORIFIC_FULL_NAME") == []
+    assert time.perf_counter() - started < 1
+    for text in ("　 私は 株式会社ABCの山田です。", "お世話になっております。営業部の山田です。"):
+        assert "山田" in _spans(honorific, text), text
+
+
+def test_phone_kept_when_jp_phone_rejects_or_after_contact_label() -> None:
+    entities = ["PHONE_NUMBER", "JP_PHONE_NUMBER"]
+    jp_phone = JpPhoneNumberRecognizer()
+    for text, number in (
+        ("お問い合わせ番号 03-1234-5678", "03-1234-5678"),
+        ("電話 090-1234-5678 個人携帯", "090-1234-5678"),
+        ("電話 090-1234-5678 件名: 見積", "090-1234-5678"),
+    ):
+        assert [text[r.start : r.end] for r in jp_phone.analyze(text, entities)] == [number]
+        assert PhoneRecognizer().analyze(text, entities) == [], text
+    # Numbers JpPhoneNumberRecognizer rejects fall back to the generic PHONE_NUMBER entity.
+    text = "注文番号 03-1234-5678"
+    assert jp_phone.analyze(text, entities) == []
+    assert [r.entity_type for r in PhoneRecognizer().analyze(text, entities)] == ["PHONE_NUMBER"]
+    assert jp_phone.analyze("0120000000円", entities) == []
+    assert jp_phone.analyze("0120000000 枚", entities) == []
+
+
+def test_honorific_and_self_intro_reject_ordinary_words() -> None:
+    honorific = JpHonorificFullNameRecognizer()
+    for text in (
+        "製品仕様\n",
+        "前回と同様、よろしくお願いします。",
+        "今日はたくさん",
+        "添付は株式会社サンプルの見積書です。",
+        "株式会社ABCの新製品です。",
+        "お世話になっております。営業部の会議です。",
+    ):
+        assert _spans(honorific, text) == [], text
+    assert _spans(honorific, "株式会社ABCの田中です。") == ["田中"]
+
+
+def test_address_town_names_with_particle_like_hiragana() -> None:
+    address = JpAddressRecognizer()
+    for text, expected in (
+        ("住所: 大阪府羽曳野市はびきの3-7-1", "大阪府羽曳野市はびきの3-7-1"),
+        ("住所: 茨城県つくば市みどりの1-2-3", "茨城県つくば市みどりの1-2-3"),
+        ("住所: 愛知県長久手市はなみずき通1-2-3", "愛知県長久手市はなみずき通1-2-3"),
+        ("大阪府和泉市はつが野1-2-3", "大阪府和泉市はつが野1-2-3"),
+    ):
+        assert _spans(address, text) == [expected], text
+    # Without a prefecture or label, or without a full lot, the particle checks still apply.
+    for text in ("羽曳野市はびきの3-7-1", "大阪府羽曳野市はびきの3"):
+        assert _spans(address, text) == [], text
+
+
+def test_vehicle_chassis_labels_and_ascii_context_word_boundaries() -> None:
+    vehicle = JpVehicleVinPlateRecognizer()
+    assert _spans(vehicle, "車体番号 HGC14-12345") == ["HGC14-12345"]
+    assert _spans(vehicle, "frame number HGC14-12345") == ["HGC14-12345"]
+    assert _spans(vehicle, "The driving log id ABC12345678901234 ok") == []
+    assert _spans(vehicle, "VIN:ABC12345678901234") == ["ABC12345678901234"]
+
+
+def test_meishi_full_ten_line_signature() -> None:
+    signature = (
+        "株式会社サンプル\n営業本部 第一営業部\n部長\n山田 太郎\n〒100-0001\n"
+        "東京都千代田区千代田1-1-1\nTEL 03-1234-5678\nFAX 03-1234-5679\n"
+        "yamada@example.co.jp\nhttps://example.co.jp"
+    )
+    assert _spans(JpMeishiBlockRecognizer(), signature) == [signature]
+
+
+def test_bracketed_confidential_marks_before_ordinary_words() -> None:
+    confidential = JpConfidentialClassificationRecognizer()
+    for text in ("【社外秘】法務部", "【極秘】はじめに", "【社外秘】とりまとめ"):
+        assert len(_results(confidential, text, "JP_CONFIDENTIAL_CLASSIFICATION")) == 1, text
+    assert _spans(confidential, "【社外秘】の資料") == []
+
+
+def test_zengin_fields_must_be_on_adjacent_field_lines() -> None:
+    zengin = JpZenginBankRoutingRecognizer()
+    text = (
+        "昨日みずほ銀行に行きました。\n会議は明日です。\n資料を確認してください。\n"
+        "売上は好調です。\n来週は休みです。\n普通 1234567"
+    )
+    assert _spans(zengin, text) == []
+    text = "お振込先\nみずほ銀行\n渋谷支店\n普通 1234567"
+    assert _spans(zengin, text) == ["みずほ銀行\n渋谷支店\n普通 1234567"]
+
+
+def test_era_birth_dates_with_bare_sei_and_more_separators() -> None:
+    era = JpEraDateRecognizer()
+    for text, expected in (
+        ("山田太郎 昭和50年4月1日生", "昭和50年4月1日"),
+        ("昭和50年4月1日生 男", "昭和50年4月1日"),
+        ("生年月日：昭和50.4.1", "昭和50.4.1"),
+        ("生年月日：昭和50/4/1", "昭和50/4/1"),
+        ("生年月日：S50-4-1", "S50-4-1"),
+    ):
+        assert _spans(era, text) == [expected], text
+    for text in ("昭和50年4月1日生産開始", "生年月日：S50-4/1"):
+        assert _spans(era, text) == [], text
+
+
+def test_health_insurance_dashed_symbol_and_combined_label() -> None:
+    insurance = JpHealthInsuranceNumberRecognizer()
+    for text, expected in (
+        ("健康保険証 記号 12-34 番号 567", "記号 12-34 番号 567"),
+        ("健康保険証 記号・番号 1234・567", "記号・番号 1234・567"),
+        ("健康保険証 記号番号: 1234-567", "記号番号: 1234-567"),
+    ):
+        assert _spans(insurance, text) == [expected], text
+
+
+def test_disability_certificate_english_labels() -> None:
+    disability = JpDisabilityCertificateRecognizer()
+    for text in (
+        "disability certificate number 12345",
+        "Disability handbook ID: 12345",
+        "disability certificate #12345",
+    ):
+        assert _spans(disability, text) == ["12345"], text
+    assert _spans(disability, "disability handbook holder, phone number 12345") == []

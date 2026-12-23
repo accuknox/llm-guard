@@ -1,3 +1,4 @@
+import re
 import unicodedata
 from typing import Any
 
@@ -25,13 +26,23 @@ def has_jp_context_keyword(text: str, start: int, end: int, keywords: list[str])
         # Multi-word English phrases are longer than the window, so they only need to end
         # within it (before the match) or start within it (after). Japanese keywords must
         # still fit entirely inside the window.
-        extra = len(normalized) if normalized.isascii() else 0
-        prefix = text[max(0, start - JP_CONTEXT_PREFIX_CHARS - extra) : start]
-        suffix = text[end : end + JP_CONTEXT_SUFFIX_CHARS + extra]
-        if (
-            normalized in unicodedata.normalize("NFKC", prefix).casefold()
-            or normalized in unicodedata.normalize("NFKC", suffix).casefold()
-        ):
+        is_ascii = normalized.isascii()
+        extra = len(normalized) if is_ascii else 0
+        # ASCII keywords must be whole words ("VIN" is not context inside "driving"); one
+        # extra character on each side lets the boundary check see past the window edge.
+        # \b is not used because Japanese characters count as word characters.
+        edge = 1 if is_ascii else 0
+        prefix = text[max(0, start - JP_CONTEXT_PREFIX_CHARS - extra - edge) : start]
+        suffix = text[end : end + JP_CONTEXT_SUFFIX_CHARS + extra + edge]
+        windows = (
+            unicodedata.normalize("NFKC", prefix).casefold(),
+            unicodedata.normalize("NFKC", suffix).casefold(),
+        )
+        if is_ascii:
+            pattern = re.compile(rf"(?<![a-z0-9]){re.escape(normalized)}(?![a-z0-9])")
+            if any(pattern.search(window) for window in windows):
+                return True
+        elif any(normalized in window for window in windows):
             return True
     return False
 

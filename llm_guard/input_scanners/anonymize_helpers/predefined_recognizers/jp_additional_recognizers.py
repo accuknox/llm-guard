@@ -63,20 +63,33 @@ class _JpContextualRecognizer(_JpPatternRecognizer):
         results = [
             result
             for result in super().analyze(text, entities, nlp_artifacts, regex_flags)
-            if has_jp_context_keyword(text, result.start, result.end, self.CONTEXT)
+            if self._has_context(text, result)
         ]
         for result in results:
             result.score = self.CONTEXT_SCORE
         return results
 
+    def _has_context(self, text: str, result: RecognizerResult) -> bool:
+        return has_jp_context_keyword(text, result.start, result.end, self.CONTEXT)
+
 
 _INSURED_SEP = rf"(?:{_SPACE}|[\r\n・,、，/／])*"
 # Labels may be followed by a colon or a topic/subject particle ("記号は1234").
 _INSURED_LABEL_GAP = rf"{_SPACE}*(?:[:：]|は|が)?{_SPACE}*"
-_INSURED_SYMBOL_PATTERN = (
-    rf"記号{_INSURED_LABEL_GAP}[0-9０-９A-Za-zＡ-Ｚａ-ｚ一-龯々ぁ-んァ-ヺ]{{1,8}}?"
-    rf"{_INSURED_SEP}番号{_INSURED_LABEL_GAP}{_DIGIT}{{1,10}}(?!{_DIGIT})"
+_INSURED_SYMBOL_CHAR = r"[0-9０-９A-Za-zＡ-Ｚａ-ｚ一-龯々ぁ-んァ-ヺ]"
+_INSURED_BRANCH = (
     rf"(?:{_INSURED_SEP}[(（]?枝番[)）]?{_INSURED_LABEL_GAP}{_DIGIT}{{2}}(?!{_DIGIT}))?"
+)
+_INSURED_SYMBOL_PATTERN = (
+    rf"記号{_INSURED_LABEL_GAP}{_INSURED_SYMBOL_CHAR}(?:{_DASH}?{_INSURED_SYMBOL_CHAR}){{0,7}}?"
+    rf"{_INSURED_SEP}番号{_INSURED_LABEL_GAP}{_DIGIT}{{1,10}}(?!{_DIGIT})"
+    rf"{_INSURED_BRANCH}"
+)
+# One label for both fields, then "symbol・number" or "symbol-number": 記号・番号 1234・567.
+_INSURED_COMBINED_PATTERN = (
+    rf"記号{_SPACE}*[・･/／]?{_SPACE}*番号{_INSURED_LABEL_GAP}"
+    rf"[0-9０-９A-Za-zＡ-Ｚａ-ｚ]{{1,8}}{_SPACE}*(?:[・･/／,、，]|{_DASH}){_SPACE}*"
+    rf"{_DIGIT}{{1,10}}(?!{_DIGIT}){_INSURED_BRANCH}"
 )
 _INSURER_PAIR_WINDOW = 80
 # 被保険者番号 is the insured person's number (e.g. employment insurance), not the insurer's.
@@ -96,6 +109,11 @@ class JpHealthInsuranceNumberRecognizer(_JpContextualRecognizer):
     ENTITY = "JP_HEALTH_INSURANCE_NUMBER"
     PATTERNS = [
         Pattern("Japanese Insured Person Symbol and Number", _INSURED_SYMBOL_PATTERN, 0.35),
+        Pattern(
+            "Japanese Insured Person Combined Symbol-Number Label",
+            _INSURED_COMBINED_PATTERN,
+            0.35,
+        ),
         Pattern(
             "Japanese Health Insurer Number",
             _bounded(rf"{_DIGIT}{{8}}|{_DIGIT}{{6}}"),
@@ -323,6 +341,14 @@ class JpZenginBankRoutingRecognizer(_JpPatternRecognizer):
         rf"(?:口座名義人?|名義人?|受取人(?:名)?){_FIELD_GAP}[^\r\n]{{1,40}}", re.MULTILINE
     )
     _TYPE_FIELD = re.compile(rf"(?:口座種別|預金種目|種目|科目){_FIELD_GAP}{_ACCOUNT_TYPE}")
+    # A line holding only a field label; its value is on the next line.
+    _LABEL_ONLY_LINE = re.compile(
+        rf"^{_SPACE}*[【\[［]?(?:お?振込先|振込口座|銀行名|金融機関名?|支店名|店名|口座種別|預金種目"
+        rf"|種目|科目|口座番号|口座名義人?|名義人?|受取人名?|{_BANK_LABEL}|{_BRANCH_LABEL})"
+        rf"[】\]］]?{_FIELD_GAP}$",
+        re.IGNORECASE,
+    )
+    _TYPE_ONLY_LINE = re.compile(rf"^{_SPACE}*{_ACCOUNT_TYPE}{_SPACE}*$")
 
     def analyze(
         self,
@@ -348,18 +374,54 @@ class JpZenginBankRoutingRecognizer(_JpPatternRecognizer):
 
         Invoices and transfer instructions often put each field on its own line. A result
         needs an account number (labeled, or after an account type) plus a bank or branch
-        field within the same block; two consecutive blank lines end a block.
+        field within the same block. The block grows from the account line only through
+        adjacent field-like lines (a field, a bare label, or the value under a bare
+        label); a prose sentence or two consecutive blank lines end it.
         """
         results = []
         line_starts = [0] + [match.end() for match in re.finditer(r"\n", text)]
 
-        def is_blank(index: int) -> bool:
-            return not text[line_starts[index] : _line_end(text, line_starts[index])].strip()
+        def line(index: int) -> str:
+            return text[line_starts[index] : _line_end(text, line_starts[index])].rstrip("\r")
 
-        def block_edge(line: int, step: int, limit: int) -> int:
-            edge, seen, index = line, 0, line + step
+        def is_blank(index: int) -> bool:
+            return not line(index).strip()
+
+        def is_label_only(index: int) -> bool:
+            return bool(self._LABEL_ONLY_LINE.match(line(index)))
+
+        def previous_content(index: int) -> int | None:
+            index -= 1
+            while index >= 0 and is_blank(index):
+                index -= 1
+            return index if index >= 0 else None
+
+        def is_field_line(index: int) -> bool:
+            content = line(index)
+            if "。" in content:
+                return False
+            if is_label_only(index) or self._TYPE_ONLY_LINE.match(content):
+                return True
+            if any(
+                pattern.search(content)
+                for pattern in (
+                    self._ACCOUNT_FIELD,
+                    self._BANK_FIELD,
+                    self._BRANCH_FIELD,
+                    self._TYPE_FIELD,
+                    self._HOLDER_FIELD,
+                )
+            ):
+                return True
+            above = previous_content(index)
+            return above is not None and is_label_only(above)
+
+        def block_edge(line_index: int, step: int, limit: int) -> int:
+            edge, seen, index = line_index, 0, line_index + step
             while 0 <= index < len(line_starts) and seen < limit:
                 if not is_blank(index):
+                    if not is_field_line(index):
+                        break
                     edge, seen = index, seen + 1
                 elif 0 <= index + step < len(line_starts) and is_blank(index + step):
                     break
@@ -413,7 +475,9 @@ _DISABILITY_WINDOW = 40
 _DISABILITY_POSSESSION = re.compile(r"所持|持って|お持ち|交付を受け|交付され|取得し|保有")
 # Generic labels that name some other number (inquiry, phone, order...) are not handbook IDs.
 _DISABILITY_FOREIGN_LABEL = re.compile(
-    r"(?:問い?合わ?せ|電話|受付|注文|会員|郵便|管理|整理|予約|申込|口座|保険者?)$"
+    r"(?:問い?合わ?せ|電話|受付|注文|会員|郵便|管理|整理|予約|申込|口座|保険者?"
+    r"|(?<![a-z])(?:phone|tel|order|member|inquiry|account|postal|zip|tracking)[ \t]*)$",
+    re.IGNORECASE,
 )
 
 
@@ -428,7 +492,8 @@ class JpDisabilityCertificateRecognizer(_JpPatternRecognizer):
 
     ENTITY = "JP_DISABILITY_CERTIFICATE_ID"
     _IDENTIFIER = (
-        rf"(?P<label>交付番号|手帳番号|番号|(?<![A-Za-zＡ-Ｚａ-ｚ])No[.．]?|第)"
+        rf"(?P<label>交付番号|手帳番号|番号"
+        rf"|(?<![A-Za-zＡ-Ｚａ-ｚ])(?:No[.．]?|number|ID)(?![A-Za-zＡ-Ｚａ-ｚ])|[#＃]|第)"
         rf"{_SPACE}*[:：]?{_SPACE}*(?:は|が)?{_SPACE}*(?:第{_SPACE}*)?"
         rf"(?P<id>(?:[A-ZＡ-Ｚ]{{1,2}}{_DASH}?)?{_DIGIT}{{3,12}})(?:{_SPACE}*号)?"
         rf"(?!{_ALNUM}|[年月日件人枚円回個歳級度])"
@@ -468,7 +533,7 @@ class JpDisabilityCertificateRecognizer(_JpPatternRecognizer):
                 "交付番号",
                 "手帳番号",
                 "第",
-            ) and _DISABILITY_FOREIGN_LABEL.search(text[max(0, label_start - 6) : label_start]):
+            ) and _DISABILITY_FOREIGN_LABEL.search(text[max(0, label_start - 12) : label_start]):
                 continue
             if not (
                 _DISABILITY_CERTIFICATE.search(before) or _DISABILITY_CERTIFICATE.search(after)
@@ -573,6 +638,12 @@ class JpAddressRecognizer(_JpPatternRecognizer):
         rf"(?:{_SPACE}*{_DASH}{_SPACE}*{_DIGIT}{{1,4}}){{0,2}}(?![0-9０-９])"
     )
     _STREET = rf"(?:{_KYOTO_STREET}|{_DISTRICT}{_LOT}|{_AZA_LOT})"
+    # Town names may begin or end with particle-like hiragana (羽曳野市はびきの, つくば市みどりの).
+    # This variant drops the particle checks, so analyze() accepts it only when a
+    # prefecture or address label anchors it and a full block/lot number follows.
+    _LOOSE_PATTERN_NAME = "Japanese Anchored Address Without Particle Checks"
+    _LOOSE_MUNICIPALITY = rf"(?:{_PLACE}{{1,10}}?[市区郡町村]){{1,3}}"
+    _LOOSE_DISTRICT = rf"{_SPACE}*{_PLACE}{{0,20}}?{_SPACE}*"
     PATTERNS = [
         Pattern(
             "Japanese Prefecture-Anchored Address",
@@ -583,6 +654,13 @@ class JpAddressRecognizer(_JpPatternRecognizer):
         Pattern(
             "Japanese Municipality-Anchored Address",
             rf"(?<![一-龯々ぁ-んァ-ヺｦ-ﾟー]){_MUNICIPALITY}{_STREET}{_TAIL}",
+            0.6,
+        ),
+        Pattern(
+            _LOOSE_PATTERN_NAME,
+            rf"(?:〒{_SPACE}*{_DIGIT}{{3}}{_DASH}?{_DIGIT}{{4}}{_SPACE}*)?"
+            rf"(?:(?:{_PREFECTURES})(?!{_PARTICLE}){_SPACE}*|(?<![一-龯々ぁ-んァ-ヺｦ-ﾟー]))"
+            rf"{_LOOSE_MUNICIPALITY}{_LOOSE_DISTRICT}{_LOT}{_TAIL}",
             0.6,
         ),
     ]
@@ -609,6 +687,13 @@ class JpAddressRecognizer(_JpPatternRecognizer):
                 span = text[result.start : result.end]
             has_full_lot = bool(_FULL_LOT.search(span))
             prefecture_anchored = bool(re.match(rf"〒|{_PREFECTURES}", span))
+            explanation = result.analysis_explanation
+            if (
+                explanation is not None
+                and explanation.pattern_name == self._LOOSE_PATTERN_NAME
+                and not ((prefecture_anchored or has_context) and has_full_lot)
+            ):
+                continue
             if not (prefecture_anchored or has_context) and not (
                 _WELL_KNOWN_MUNICIPALITY.match(span) and has_full_lot
             ):
@@ -654,6 +739,7 @@ _MARK_LABEL = re.compile(
 _MARK_PROSE_SUFFIX = re.compile(
     r"^(?:の|を|が|は|に|で|と|も|について|として|保護法|法|制度|事件|報道|漏えい|漏洩)"
 )
+_BRACKETED_MARK_PROSE_SUFFIX = re.compile(r"^(?:の|を|が|について|として)")
 
 
 def _is_document_marking(text: str, start: int, end: int) -> bool:
@@ -678,11 +764,14 @@ def _is_document_marking(text: str, start: int, end: int) -> bool:
     following = stripped_after
     if stripped_after[:1] in tuple(_CLOSE_BRACKETS):
         following = stripped_after[1:].lstrip(" \t　")
+    # A bracketed stamp (【社外秘】) is a marking unless a modifying particle shows it is
+    # talked about ("【社外秘】の資料"). Single characters that begin ordinary words (法務部,
+    # はじめに, とりまとめ) do not count there.
+    if bracketed:
+        return not _BRACKETED_MARK_PROSE_SUFFIX.match(following)
     if _MARK_PROSE_SUFFIX.match(following):
         return False
 
-    if bracketed:
-        return True
     if not _MARK_FILLER.sub("", _ANY_MARK.sub("", before + after)):
         return True
     if not before.strip() and stripped_after[:1] in (":", "："):
@@ -799,6 +888,10 @@ _HONORIFIC_PLACE_NAMES = frozenset(
     {"日本", "東京", "東京都", "大阪", "大阪府", "京都", "京都府", "北海道", "神奈川", "埼玉"}
     | {"愛知", "兵庫", "横浜", "名古屋", "新宿", "池袋", "札幌", "神戸", "博多"}
 )
+# Ordinary words that merely end in an honorific character: 製品仕様, 同様, たくさん.
+_HONORIFIC_WORD_ENDINGS = ("仕様", "同様", "多様", "模様", "異様", "一様", "たくさん")
+# A particle between kanji ("前回と同", "東京の田中") means the span is a phrase, not a name.
+_HONORIFIC_PARTICLE = re.compile(r"[一-龯々][のはをにがとでもへ][一-龯々]")
 _JOB_TITLES = (
     "代表取締役社長",
     "代表取締役",
@@ -852,10 +945,14 @@ class JpHonorificFullNameRecognizer(_JpPatternRecognizer):
     # A department plus job title before the name, e.g. "営業部長 山田花子様".
     _TITLE_PREFIX = re.compile(rf"[一-龯々ァ-ヺー]{{0,8}}?(?:{'|'.join(_JOB_TITLES)})")
     # Self-introductions: "株式会社ABCの山田です", "営業部の山田太郎です", "山田と申します".
+    # The leading whitespace is a single run and org starts with a non-space character, so
+    # long whitespace cannot be split between several optional parts (catastrophic
+    # backtracking on padded prompts).
     _SELF_INTRO = re.compile(
-        r"(?:^|(?<=[。、！!\n]))[ \t　]*(?:私は?|わたくし(?:は)?|弊社)?[ \t　、]*"
-        r"(?:(?P<org>[^、。の\n]{0,30}?(?:株式会社|有限会社|合同会社)[^、。の\n]{0,30}?"
-        r"|[^、。の\n]{0,30}?(?:[部課室]|チーム|事務所|センター|グループ|[^\s、。の]社))の)?"
+        r"(?:^|(?<=[。、！!\n]))[ \t　、]*(?:(?:私は?|わたくし(?:は)?|弊社)[ \t　、]*)?"
+        r"(?:(?P<org>(?=[^\s、。の])(?:[^、。の\n]{0,30}?(?:株式会社|有限会社|合同会社)"
+        r"[^、。の\n]{0,30}?"
+        r"|[^、。の\n]{0,30}?(?:[部課室]|チーム|事務所|センター|グループ|[^\s、。の]社)))の)?"
         r"(?P<name>[一-龯々]{1,4}(?:[ \t　]?[一-龯々ぁ-んァ-ヺ]{1,4})?)"
         r"(?P<tail>と申します|と申しま|です(?=[。、！!\s]|$))",
         re.MULTILINE,
@@ -863,8 +960,15 @@ class JpHonorificFullNameRecognizer(_JpPatternRecognizer):
     _SELF_INTRO_NON_NAMES = frozenset(
         {"担当", "代表", "窓口", "方針", "予定", "資料", "製品", "商品", "回答", "対応", "内容"}
         | {"結果", "案内", "所属", "一員", "社員", "以上", "本日", "今回", "前回", "次回", "当社"}
+        | {"連絡", "報告", "確認", "提案", "依頼", "請求", "見積", "納品", "発注", "注文", "相談"}
+        | {"質問", "件名", "用件", "目的", "理由", "問題", "課題", "状況", "詳細", "概要", "日程"}
     )
     _SELF_INTRO_NON_NAME_SUFFIX = tuple("者員長部課室社所店局") + _JOB_TITLES
+    # Common noun endings for the "<org>の<noun>です" form: 見積書, 新製品, 会議. 中 and 目
+    # are left out because they end common surnames (田中, 夏目).
+    _SELF_INTRO_NOUN_SUFFIX = tuple(
+        "書品議料案表票類物図版器機件費額量式性的等化帳誌紙稿集録会策題点"
+    )
     # "〇〇部の山田です" is ambiguous on its own ("営業部の判断です"); it needs a company
     # name or an e-mail opening greeting before it.
     _LEGAL_ENTITY = re.compile(r"株式会社|有限会社|合同会社")
@@ -918,6 +1022,7 @@ class JpHonorificFullNameRecognizer(_JpPatternRecognizer):
                 or name in self._SELF_INTRO_NON_NAMES
                 or name in _HONORIFIC_EXCLUSIONS
                 or name.endswith(self._SELF_INTRO_NON_NAME_SUFFIX)
+                or (match["tail"] == "です" and name.endswith(self._SELF_INTRO_NOUN_SUFFIX))
             ):
                 continue
             results.append(
@@ -936,6 +1041,8 @@ class JpHonorificFullNameRecognizer(_JpPatternRecognizer):
 
     def _trim_and_check_name(self, text: str, result: RecognizerResult) -> bool:
         span = text[result.start : result.end]
+        if re.sub(rf"{_SPACE}+", "", span).endswith(_HONORIFIC_WORD_ENDINGS):
+            return False
         name = self._HONORIFIC.sub("", span)
         # _NAME excludes "ー", so "センター長 山田様" matches from "長"; include the katakana
         # word before the match when looking for a job title.
@@ -968,6 +1075,7 @@ class JpHonorificFullNameRecognizer(_JpPatternRecognizer):
             or compact in _HONORIFIC_PLACE_NAMES
             or compact.endswith(_HONORIFIC_ORG_SUFFIXES)
             or _HONORIFIC_DEPARTMENT.search(compact)
+            or _HONORIFIC_PARTICLE.search(compact)
         )
 
 
@@ -1016,6 +1124,10 @@ class JpMeishiBlockRecognizer(LocalRecognizer):
     _PHONE_LABEL = re.compile(r"(?:TEL|FAX|電話|携帯|Mobile|Phone)[ \t:]*([^\r\n]+)", re.IGNORECASE)
     _DELIMITER = re.compile(r"^[ \t　]*(?:[-‐―ー=_*━─~〜]{2,}[ \t　]*)?$")
     _SEGMENT_SEPARATOR = re.compile(r"(、|[ \t　]{2,})")
+    # A full signature (company, department, title, name, postal code, address, building,
+    # TEL, FAX, mobile, e-mail, URL) runs to about 12 lines; MAX_BLOCK_CHARS bounds size.
+    MAX_BLOCK_SEGMENTS = 16
+    MAX_BLOCK_CHARS = 400
 
     def __init__(self, supported_language: str = "en") -> None:
         super().__init__(supported_entities=[self.ENTITY], supported_language=supported_language)
@@ -1101,10 +1213,10 @@ class JpMeishiBlockRecognizer(LocalRecognizer):
     def _append_block_result(
         self, text: str, lines: list[tuple[int, int]], results: list[RecognizerResult]
     ) -> None:
-        if not lines or len(lines) > 8:
+        if not lines or len(lines) > self.MAX_BLOCK_SEGMENTS:
             return
         start, end = lines[0][0], lines[-1][1]
-        if end - start > 400:
+        if end - start > self.MAX_BLOCK_CHARS:
             return
         normalized = "\n".join(unicodedata.normalize("NFKC", text[s:e]) for s, e in lines)
         if not (
@@ -1254,8 +1366,8 @@ _ERA_DATE = (
     rf"(?P<month>{_ERA_NUMBER}){_SPACE}*月{_SPACE}*(?P<day>{_ERA_NUMBER}){_SPACE}*日"
 )
 _ERA_DOTTED_DATE = (
-    rf"(?P<era>[MTSHRＭＴＳＨＲ]){_SPACE}*(?P<year>{_ERA_NUMBER})[.．/／]"
-    rf"(?P<month>{_ERA_NUMBER})[.．/／](?P<day>{_ERA_NUMBER})"
+    rf"(?P<era>{_ERA_NAME}){_SPACE}*(?P<year>{_ERA_NUMBER})(?P<sep>[.．/／]|{_DASH})"
+    rf"(?P<month>{_ERA_NUMBER})(?P=sep)(?P<day>{_ERA_NUMBER})"
 )
 
 
@@ -1269,6 +1381,14 @@ class JpEraDateRecognizer(_JpContextualRecognizer):
     ]
     CONTEXT = ["生年月日", "生まれ", "誕生日", "date of birth", "born"]
     CONTEXT_SCORE = 0.8
+    # "昭和50年4月1日生" (born); 生 followed by another kanji is a different word (生産).
+    _BIRTH_SUFFIX = re.compile(r"生(?![一-龯々])")
+
+    def _has_context(self, text: str, result: RecognizerResult) -> bool:
+        return bool(self._BIRTH_SUFFIX.match(text, result.end)) or super()._has_context(
+            text, result
+        )
+
     ERA_RANGES = {
         "明治": (1868, date(1873, 1, 1), date(1912, 7, 30)),
         "大正": (1912, date(1912, 7, 30), date(1926, 12, 25)),
@@ -1365,6 +1485,7 @@ class JpVehicleVinPlateRecognizer(_JpContextualRecognizer):
     ]
     CONTEXT = [
         "車台番号",
+        "車体番号",
         "車両番号",
         "登録番号",
         "ナンバープレート",
@@ -1372,6 +1493,7 @@ class JpVehicleVinPlateRecognizer(_JpContextualRecognizer):
         "車検証",
         "license plate",
         "chassis number",
+        "frame number",
         "vehicle identification number",
     ]
     CONTEXT_SCORE = 0.7
@@ -1513,10 +1635,6 @@ class JpCreditCardRecognizer(CreditCardRecognizer):
     ) -> list[RecognizerResult]:
         return super().analyze(text, [self.ENTITY], nlp_artifacts, regex_flags)
 
-    def jcb_range_spans(self, text: str) -> list[tuple[int, int]]:
-        """Return every Luhn-valid 3528-3589 number span, before context filtering."""
-        return [(result.start, result.end) for result in self._validated_matches(text)]
-
     def analyze(
         self,
         text: str,
@@ -1546,9 +1664,9 @@ class JpCreditCardJcbRecognizer(JpCreditCardRecognizer):
     """Report Luhn-valid 16-digit numbers in the 3528-3589 range as JCB.
 
     Card context scores 0.85; bare numbers score 0.4 (below the default threshold) and
-    numbers after another identifier label ("注文番号") are dropped. When this entity is
-    requested, the generic CREDIT_CARD recognizer steps aside for every such span, so a
-    bare JCB-range number is never masked at Presidio's 1.0 card score.
+    numbers after another identifier label ("注文番号") are dropped. The generic
+    CREDIT_CARD recognizer steps aside only for spans reported here at the context score,
+    so a number this recognizer scores low or rejects is still masked as CREDIT_CARD.
     """
 
     ENTITY = "JP_CREDIT_CARD_JCB"
@@ -1560,7 +1678,13 @@ class JpPhoneNumberRecognizer(LocalRecognizer):
 
     ENTITY = "JP_PHONE_NUMBER"
     SCORE = 0.75
-    _AMOUNT_AFTER = re.compile(rf"{_SPACE}*(?:円|万円|件|個|枚|ドル|yen\b)", re.IGNORECASE)
+    # Money units always mean an amount. 件/個/枚 only count when they end the word, so
+    # "090-1234-5678 個人携帯" and "件名" are not read as counts.
+    _AMOUNT_AFTER = re.compile(
+        rf"{_SPACE}*(?:円|万円|ドル|yen\b|(?:件|個|枚)(?![一-龯々]))", re.IGNORECASE
+    )
+    # "お問い合わせ番号" introduces a contact phone as often as an inquiry ID.
+    _CONTACT_LABEL = re.compile(rf"問い?合わ?せ(?:先)?(?:番号)?{_SPACE}*(?:[:：]|は)?{_SPACE}*$")
 
     def __init__(self, supported_language: str = "en") -> None:
         super().__init__(supported_entities=[self.ENTITY], supported_language=supported_language)
@@ -1588,6 +1712,11 @@ class JpPhoneNumberRecognizer(LocalRecognizer):
                 },
             )
             for start, end in find_jp_phone_spans(text)
-            if not _follows_other_number_label(text, start)
-            and not self._AMOUNT_AFTER.match(text, end)
+            if not self._is_other_number(text, start) and not self._AMOUNT_AFTER.match(text, end)
         ]
+
+    def _is_other_number(self, text: str, start: int) -> bool:
+        if not _follows_other_number_label(text, start):
+            return False
+        line_start = text.rfind("\n", 0, start) + 1
+        return not self._CONTACT_LABEL.search(text[max(line_start, start - 20) : start])
