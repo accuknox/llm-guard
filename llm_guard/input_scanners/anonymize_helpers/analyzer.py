@@ -74,11 +74,21 @@ def _add_recognizers(
                 continue
 
             if isinstance(reuse, dict):
-                new_recognizer = copy.deepcopy(
-                    registry.get_recognizers(language=reuse["language"], entities=[reuse["name"]])[
-                        0
-                    ]
+                source_language, source_entity = reuse["language"], reuse["name"]
+                # Entity-filtered lookups are unordered; keep registry registration priority.
+                source = next(
+                    (
+                        recognizer
+                        for recognizer in registry.get_recognizers(
+                            language=source_language, all_fields=True
+                        )
+                        if source_entity in recognizer.get_supported_entities()
+                    ),
+                    None,
                 )
+                if source is None:
+                    raise ValueError(f"No {source_language} recognizer for {source_entity}")
+                new_recognizer = copy.deepcopy(source)
                 new_recognizer.supported_language = language
                 registry.add_recognizer(new_recognizer)
             else:

@@ -15,6 +15,21 @@ class PhoneRecognizer(PresidioPhoneRecognizer):
     )
     SCORE = 0.75
 
+    def __init__(
+        self,
+        context: list[str] | None = None,
+        supported_language: str = "en",
+        supported_regions: tuple[str, ...] | list[str] | None = None,
+        leniency: int | None = 1,
+    ):
+        # Presidio binds its own region tuple as the default argument, which would ignore ours.
+        super().__init__(
+            context=context,
+            supported_language=supported_language,
+            supported_regions=supported_regions or self.DEFAULT_SUPPORTED_REGIONS,
+            leniency=leniency,
+        )
+
     INDIAN_PHONE_PATTERN = re.compile(
         r"(?<![A-Za-z0-9])"
         r"(?:(?:\+?91)[ -]?[6-9](?:[ -]?\d){9}"
@@ -74,5 +89,18 @@ class PhoneRecognizer(PresidioPhoneRecognizer):
                     },
                 )
             )
+
+        if "JP_PHONE_NUMBER" in entities:
+            from .jp_additional_recognizers import JpPhoneNumberRecognizer
+
+            # Yield only the spans JpPhoneNumberRecognizer actually reports; numbers it
+            # rejects (amounts, other-ID labels) keep their generic PHONE_NUMBER result.
+            jp_spans = {
+                (result.start, result.end)
+                for result in JpPhoneNumberRecognizer(
+                    supported_language=self.supported_language
+                ).analyze(text, ["JP_PHONE_NUMBER"])
+            }
+            results = [result for result in results if (result.start, result.end) not in jp_spans]
 
         return EntityRecognizer.remove_duplicates(results)
